@@ -125,7 +125,9 @@ details.help p{margin:6px 0 0;max-width:70ch;line-height:1.5}
     <span class="spacer"></span>
     <button class="ctl listen" type="button" id="listenBtn" aria-pressed="false">Listen</button>
     <label class="sens" id="sensWrap" hidden>Sensitivity <input type="range" id="sens" min="1" max="10" value="5"></label>
-    <span class="chip meter" id="listenStatus" hidden>Listening</span>
+    <span class="chip meter" id="listenStatus" hidden>Play one note</span>
+    <button class="ctl" type="button" id="undo" hidden>Undo note</button>
+    <label class="sens" id="octWrap" hidden>Octave fix <select class="ctl" id="octSel"><option value="-1">−1</option><option value="0" selected>0</option><option value="1">+1</option></select></label>
     <button class="ctl" type="button" id="midiBtn">Connect MIDI</button>
     <span class="chip" id="midiStatus">MIDI off</span>
   </div>
@@ -146,7 +148,7 @@ details.help p{margin:6px 0 0;max-width:70ch;line-height:1.5}
 
   <details class="help">
     <summary>Listening, MIDI keyboards, iPad, and the crowding warning</summary>
-    <p>Listen uses the microphone to hear a real piano. Play a chord and let it ring for a moment. Chord names come out well; exact octaves are less certain, especially for very low notes and notes doubled an octave apart. If it picks up stray notes, lower the sensitivity. If it misses notes, raise it. The built-in sound turns off while listening so the app doesn't hear itself.</p>
+    <p>Listen builds a chord from single notes. Tap Listen, then play one note at a time and let each ring for a moment; each new note joins the chord. Playing several notes at once confuses it. Tap a key on screen to remove a wrong note, or use Undo note. If every note lands an octave too high or low on your piano, set Octave fix to −1 or +1; it remembers your choice. Raise the sensitivity if it misses quiet notes, lower it if it picks up room noise.</p>
     <p>Tap keys or type a chord name on any device. To play from a MIDI keyboard, press Connect MIDI in Chrome or Edge on a Mac or PC. Safari on iPad and iPhone has no Web MIDI, so on iPad you'll need a browser app that adds it. If Connect MIDI says it's blocked, the page is running inside a frame that doesn't allow MIDI. Open a standalone copy of this page in Chrome instead.</p>
     <p>Labels turn amber when two neighboring notes sit below their low-interval limit, the pitch where that interval starts to sound muddy (a minor 3rd below C3, a major 3rd below Bb2, and so on). Labels get bigger when a note has more room above it.</p>
   </details>
@@ -436,71 +438,47 @@ midiBtn.onclick=async()=>{
 };
 
 /* ---------- listen through the microphone ----------
-   Each frame: find the strongest note whose fundamental and overtones are present,
-   subtract its overtones from the spectrum, repeat. Notes must show up in 2 of the
-   last 3 frames; a new attack (sudden jump in level) starts a fresh chord. */
+   One note at a time: each new note you play (a fresh attack, or a different
+   steady pitch) is detected with the YIN pitch tracker and added to the chord. */
 const listenBtn=document.getElementById("listenBtn"), sensEl=document.getElementById("sens"),
-      sensWrap=document.getElementById("sensWrap"), listenStatus=document.getElementById("listenStatus");
-let L=null;
-const HW=[1,.8,.6,.45,.35,.3,.25,.2], DECAY=[1,.9,.7,.5,.4,.3,.22,.16,.12,.09];
-const freqOf=m=>440*2**((m-69)/12);
+      sensWrap=document.getElementById("sensWrap"), listenStatus=document.getElementById("listenStatus"),
+      undoBtn=document.getElementById("undo");
+let L=null; const added=[];
 
-function detectFrame(){
-  const {an,buf,sr}=L; an.getFloatFrequencyData(buf);
-  const N=buf.length, binHz=sr/(2*N), S=new Float32Array(N);
-  for(let i=0;i<N;i++)S[i]=Number.isFinite(buf[i])?10**(buf[i]/20):0;
-  const b0=Math.floor(55/binHz), b1=Math.min(N-1,Math.floor(4500/binHz));
-  const sorted=Array.from(S.subarray(b0,b1)).sort((a,b)=>a-b), floor=sorted[sorted.length>>1]+1e-12;
-  let top=0; for(let i=b0;i<=b1;i++)if(S[i]>top)top=S[i];
-  const sens=+sensEl.value, gate=10**((26-sens*2)/20), rel=.36-sens*.025, absMin=10**((-48-sens*4)/20);
-  const range=(f,c)=>{const r=2**(c/1200);return [Math.max(0,Math.floor(f/r/binHz)),Math.min(N-1,Math.ceil(f*r/binHz))]};
-  const peak=(f,c=35)=>{const [lo,hi]=range(f,c);let mx=0;for(let i=lo;i<=hi;i++)if(S[i]>mx)mx=S[i];return mx};
-  const level=Math.min(1,Math.max(0,(20*Math.log10(top+1e-12)+90)/60));
-  if(top<absMin||top<floor*gate)return {notes:[],level};
-  const found=[]; let first=0;
-  for(let it=0;it<8;it++){
-    let best=-1,bs=0,bf=0;
-    for(let m=36;m<=90;m++){
-      if(found.includes(m))continue;
-      const f=freqOf(m), p1=peak(f);
-      if(p1<floor*gate||p1<top*.04)continue;
-      let s=0; for(let h=1;h<=8;h++){const fh=f*h; if(fh>sr/2-200)break; s+=HW[h-1]*peak(fh)}
-      if(s>bs){bs=s;best=m;bf=p1}
-    }
-    if(best<0)break;
-    if(!it)first=bs; else if(bs<first*rel)break;
-    found.push(best);
-    const f=freqOf(best);
-    for(let h=1;h<=10;h++){
-      const [lo,hi]=range(f*h,45);
-      for(let i=lo;i<=hi;i++)S[i]=h===1?S[i]*.05:Math.max(0,S[i]-bf*DECAY[h-1]);
+function yin(buf,sr){
+  const W=buf.length>>1, minTau=Math.floor(sr/2100), maxTau=Math.min(W-1,Math.floor(sr/60)), d=new Float32Array(maxTau+2);
+  for(let tau=1;tau<=maxTau+1;tau++){let s=0;for(let i=0;i<W;i++){const x=buf[i]-buf[i+tau];s+=x*x}d[tau]=s}
+  let run=0; d[0]=1; for(let tau=1;tau<=maxTau+1;tau++){run+=d[tau]; d[tau]=run?d[tau]*tau/run:1}
+  for(let t=minTau;t<=maxTau;t++){
+    if(d[t]<.15){
+      while(t+1<=maxTau&&d[t+1]<d[t])t++;
+      const t2=2*t; if(t2+3<=maxTau){let m2=t2-3; for(let k=t2-3;k<=t2+3;k++)if(d[k]<d[m2])m2=k; if(d[t]>.06&&d[m2]<d[t]*.5)t=m2}
+      const a=d[t-1],b=d[t],c=d[t+1], den=a-2*b+c, sh=den?(a-c)/(2*den):0;
+      return {f:sr/(t+sh),conf:1-b};
     }
   }
-  return {notes:found,level};
+  return null;
 }
 
 function listenTick(){
-  const an2=L.an2, td=L.td; an2.getFloatTimeDomainData(td);
+  const td=L.td; L.an.getFloatTimeDomainData(td);
   let e=0; for(let i=0;i<td.length;i++)e+=td[i]*td[i]; const rms=Math.sqrt(e/td.length);
-  const onset=rms>L.avg*2.2&&rms>.004; L.avg=L.avg*.8+rms*.2;
-  const r=detectFrame();
-  listenStatus.style.setProperty("--lvl",Math.round(r.level*100)+"%");
-  if(!r.notes.length){
-    L.quiet++; L.hist=[];
-    if(L.quiet>=3&&heard.size){heard.clear(); L.union=new Set(); render()}
-    return;
-  }
-  L.quiet=0;
-  if(onset){L.hist=[]; L.union=new Set()}
-  L.hist.push(new Set(r.notes)); if(L.hist.length>3)L.hist.shift();
-  if(L.hist.length<2)return;
-  const stable=r.notes.filter(m=>L.hist.filter(s=>s.has(m)).length>=2);
-  stable.forEach(m=>L.union.add(m));
-  const same=L.union.size===heard.size&&[...L.union].every(m=>heard.has(m));
-  if(!same&&L.union.size){
-    if(!heard.size)lastShown=[];
-    heard.clear(); L.union.forEach(m=>heard.add(m)); hint=null; isExample=false; lastNote=null;
-    render();
+  const thr=.008/1.5**(+sensEl.value-5);
+  listenStatus.style.setProperty("--lvl",Math.round(Math.min(1,rms/(thr*6))*100)+"%");
+  if(rms>L.avg*1.8&&rms>thr){L.armed=true; L.cand=null; L.count=0}
+  L.avg=L.avg*.8+rms*.2;
+  if(rms<thr){L.cand=null; L.count=0; return}
+  const p=yin(td,L.sr); if(!p||p.conf<.85){L.count=0; return}
+  const exact=69+12*Math.log2(p.f/440), m=Math.round(exact)+12*(+octSel.value);
+  if(Math.abs(exact-Math.round(exact))>.4||m<21||m>108){L.count=0; return}
+  if(m===L.cand)L.count++; else {L.cand=m; L.count=1}
+  if(L.count<3)return;
+  if(!L.armed&&m===L.last)return;
+  L.armed=false; L.last=m;
+  listenStatus.textContent="Heard "+octName(m);
+  if(!latched.has(m)){
+    if(!latched.size)lastShown=[];
+    latched.add(m); added.push(m); hint=null; isExample=false; lastNote=m; render();
   }
 }
 
@@ -517,23 +495,26 @@ async function startListening(){
     listenStatus.textContent=err&&err.name==="NotAllowedError"?"Microphone blocked":"Microphone unavailable";
     document.querySelector("details.help").open=true; return;
   }
-  const src=ctx.createMediaStreamSource(stream), an=ctx.createAnalyser(), an2=ctx.createAnalyser();
-  an.fftSize=32768; an.smoothingTimeConstant=.3; an.minDecibels=-120; an.maxDecibels=0; an2.fftSize=2048;
-  src.connect(an); src.connect(an2);
-  L={ctx,stream,an,an2,sr:ctx.sampleRate,buf:new Float32Array(an.frequencyBinCount),td:new Float32Array(an2.fftSize),
-     avg:0,quiet:0,hist:[],union:new Set(),timer:0};
+  const src=ctx.createMediaStreamSource(stream), an=ctx.createAnalyser();
+  an.fftSize=4096; src.connect(an);
+  L={ctx,stream,an,sr:ctx.sampleRate,td:new Float32Array(an.fftSize),avg:0,armed:true,cand:null,count:0,last:null,timer:0};
   L.timer=setInterval(listenTick,70);
   if(soundOn)soundBtn.click();
-  latched.clear(); hint=null; isExample=false; lastShown=[]; render();
+  latched.clear(); added.length=0; hint=null; isExample=false; lastShown=[]; render();
+  undoBtn.hidden=false; octWrap.hidden=false;
   listenBtn.setAttribute("aria-pressed","true"); listenBtn.textContent="Stop listening";
-  sensWrap.hidden=false; listenStatus.hidden=false; listenStatus.className="chip meter"; listenStatus.textContent="Listening";
+  sensWrap.hidden=false; listenStatus.hidden=false; listenStatus.className="chip meter"; listenStatus.textContent="Play one note";
 }
 function stopListening(){
   if(L){clearInterval(L.timer); L.stream.getTracks().forEach(t=>t.stop()); L.ctx.close(); L=null}
-  heard.clear(); render();
+  render(); undoBtn.hidden=true; octWrap.hidden=true;
   listenBtn.setAttribute("aria-pressed","false"); listenBtn.textContent="Listen"; sensWrap.hidden=true; listenStatus.hidden=true;
 }
 listenBtn.onclick=()=>L?stopListening():startListening();
+undoBtn.onclick=()=>{ while(added.length){const m=added.pop(); if(latched.has(m)){latched.delete(m); break}} if(L)L.last=null; hint=null; render(); };
+const octSel=document.getElementById("octSel"), octWrap=document.getElementById("octWrap");
+try{const v=localStorage.getItem("vl-mic-octave"); if(v!==null)octSel.value=v}catch(e){}
+octSel.onchange=()=>{try{localStorage.setItem("vl-mic-octave",octSel.value)}catch(e){}};
 document.addEventListener("visibilitychange",()=>{if(document.hidden&&L)stopListening()});
 
 if("serviceWorker" in navigator&&location.protocol==="https:"&&/github\.io$/.test(location.hostname)){
